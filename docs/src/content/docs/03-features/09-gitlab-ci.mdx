@@ -1,0 +1,723 @@
+---
+title: GitLab CI
+slug: features/gitlab-ci
+sidebar:
+  label: GitLab CI
+  order: 9
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+[GitLab CI/CD](https://docs.gitlab.com/ee/ci/) is a powerful continuous integration and delivery platform built into GitLab. When combined with Terragrunt, it enables automated, consistent, and reliable infrastructure deployments across multiple environments.
+
+## Why use GitLab CI with Terragrunt?
+
+Terragrunt and GitLab CI complement each other to provide:
+
+- **Immutable infrastructure pipelines**: Version your infrastructure changes and promote them through environments with confidence
+- **DRY CI configuration**: Use GitLab's `include` and Terragrunt's `include` together to eliminate duplication
+- **Parallel deployments**: Leverage GitLab's parallel job execution with Terragrunt's unit-based architecture
+- **Built-in state management**: GitLab's integrated Terraform state backend can be used with Terragrunt
+- **Merge request workflows**: Automatic plan comments and approval gates for infrastructure changes
+
+<Aside type="tip">
+  This guide assumes familiarity with both Terragrunt units and GitLab CI basics. If you're new to Terragrunt units, start with the [Units overview](/features/units).
+</Aside>
+
+## Basic GitLab CI configuration
+
+Here's a minimal `.gitlab-ci.yml` for a Terragrunt project:
+
+```yaml
+# .gitlab-ci.yml
+image: alpine/terragrunt:latest
+
+variables:
+  # Prevent interactive prompts
+  TF_INPUT: "false"
+  # Enable colored output in CI logs
+  TF_CLI_ARGS: "-no-color"
+  # Terragrunt non-interactive mode
+  TG_NON_INTERACTIVE: "true"
+
+stages:
+  - validate
+  - plan
+  - apply
+
+# Cache Terraform providers and modules
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - .terragrunt-cache/
+    - .terraform.d/plugin-cache/
+
+before_script:
+  - terragrunt --version
+  - terraform --version
+
+validate:
+  stage: validate
+  script:
+    - cd ${CI_PROJECT_DIR}/live/${ENVIRONMENT}
+    - terragrunt run-all validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+plan:
+  stage: plan
+  script:
+    - cd ${CI_PROJECT_DIR}/live/${ENVIRONMENT}
+    - terragrunt run-all plan -out=tfplan
+  artifacts:
+    name: tfplan-${ENVIRONMENT}
+    paths:
+      - live/**/tfplan
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+apply:
+  stage: apply
+  script:
+    - cd ${CI_PROJECT_DIR}/live/${ENVIRONMENT}
+    - terragrunt run-all apply tfplan
+  dependencies:
+    - plan
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+  when: manual
+  environment:
+    name: ${ENVIRONMENT}
+```
+
+## Multi-environment deployment strategy
+
+For managing multiple environments (dev, staging, production), use GitLab's [environments](https://docs.gitlab.com/ee/ci/environments/) and [variables](https://docs.gitlab.com/ee/ci/variables/):
+
+```yaml
+# .gitlab-ci.yml
+stages:
+  - validate
+  - plan
+  - apply
+
+# Base template for all Terragrunt jobs
+.terraform_base:
+  image: alpine/terragrunt:latest
+  cache:
+    key: ${CI_COMMIT_REF_SLUG}
+    paths:
+      - .terragrunt-cache/
+  before_script:
+    - terragrunt --version
+
+# Environment-specific configurations
+.deploy_dev:
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: dev
+    AWS_PROFILE: dev
+    # Use local backend for dev to reduce costs
+    TG_BACKEND_PREFIX: dev
+
+.deploy_staging:
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: staging
+    AWS_PROFILE: staging
+    TG_BACKEND_PREFIX: staging
+  environment:
+    name: staging
+    url: https://staging.example.com
+
+.deploy_production:
+  extends: .terraform_base
+  variables:
+    ENVIRONMENT: production
+    AWS_PROFILE: production
+    TG_BACKEND_PREFIX: production
+  environment:
+    name: production
+    url: https://production.example.com
+
+# Dev jobs
+validate:dev:
+  extends: .deploy_dev
+  stage: validate
+  script:
+    - cd live/dev
+    - terragrunt run-all validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH =~ /^feature\//
+
+plan:dev:
+  extends: .deploy_dev
+  stage: plan
+  script:
+    - cd live/dev
+    - terragrunt run-all plan -out=tfplan
+  artifacts:
+    paths:
+      - live/dev/**/tfplan
+    expire_in: 1 day
+
+apply:dev:
+  extends: .deploy_dev
+  stage: apply
+  script:
+    - cd live/dev
+    - terragrunt run-all apply tfplan
+  dependencies:
+    - plan:dev
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+# Staging jobs
+validate:staging:
+  extends: .deploy_staging
+  stage: validate
+  script:
+    - cd live/staging
+    - terragrunt run-all validate
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+plan:staging:
+  extends: .deploy_staging
+  stage: plan
+  script:
+    - cd live/staging
+    - terragrunt run-all plan -out=tfplan
+  artifacts:
+    paths:
+      - live/staging/**/tfplan
+    expire_in: 1 week
+
+apply:staging:
+  extends: .deploy_staging
+  stage: apply
+  script:
+    - cd live/staging
+    - terragrunt run-all apply tfplan
+  dependencies:
+    - plan:staging
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  when: manual
+
+# Production jobs
+validate:production:
+  extends: .deploy_production
+  stage: validate
+  script:
+    - cd live/production
+    - terragrunt run-all validate
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+
+plan:production:
+  extends: .deploy_production
+  stage: plan
+  script:
+    - cd live/production
+    - terragrunt run-all plan -out=tfplan
+  artifacts:
+    paths:
+      - live/production/**/tfplan
+    expire_in: 1 week
+
+apply:production:
+  extends: .deploy_production
+  stage: apply
+  script:
+    - cd live/production
+    - terragrunt run-all apply tfplan
+  dependencies:
+    - plan:production
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  when: manual
+  allow_failure: false
+```
+
+## State file management best practices
+
+### Using GitLab-managed Terraform State
+
+GitLab provides a built-in [Terraform state backend](https://docs.gitlab.com/ee/user/infrastructure/iac/terraform_state.html). Configure Terragrunt to use it:
+
+```hcl
+# terragrunt.hcl
+remote_state {
+  backend = "http"
+  config = {
+    address        = "${get_env("CI_API_V4_URL")}/projects/${get_env("CI_PROJECT_ID")}/terraform/state/${path_relative_to_include()}"
+    lock_address   = "${get_env("CI_API_V4_URL")}/projects/${get_env("CI_PROJECT_ID")}/terraform/state/${path_relative_to_include()}/lock"
+    unlock_address = "${get_env("CI_API_V4_URL")}/projects/${get_env("CI_PROJECT_ID")}/terraform/state/${path_relative_to_include()}/lock"
+    username       = get_env("GITLAB_USER_LOGIN")
+    password       = get_env("CI_JOB_TOKEN")
+    lock_method    = "POST"
+    unlock_method  = "DELETE"
+    retry_wait_min = 5
+  }
+}
+```
+
+### Using S3/DynamoDB for state
+
+For production workloads, you may prefer S3 with DynamoDB locking:
+
+```hcl
+# terragrunt.hcl
+remote_state {
+  backend = "s3"
+  config = {
+    bucket         = "mycompany-terraform-state-${get_aws_account_id()}"
+    key            = "${path_relative_to_include()}/terraform.tfstate"
+    region         = "us-west-2"
+    encrypt        = true
+    dynamodb_table = "terragrunt-locks"
+    
+    # Use environment-specific state paths
+    key = "${get_env("ENVIRONMENT", "dev")}/${path_relative_to_include()}/terraform.tfstate"
+  }
+}
+```
+
+### State isolation per environment
+
+<Aside type="caution">
+  Never share state files between environments. Always use separate state backends for dev, staging, and production.
+</Aside>
+
+```hcl
+# env.hcl (one per environment)
+locals {
+  environment = "production"  # Change per environment
+}
+
+# terragrunt.hcl (in each unit)
+include "env" {
+  path = find_in_parent_folders("env.hcl")
+}
+
+remote_state {
+  backend = "s3"
+  config = {
+    bucket = "mycompany-terraform-state-${include.env.locals.environment}"
+    key    = "${path_relative_to_include()}/terraform.tfstate"
+    region = "us-west-2"
+  }
+}
+```
+
+## Complete working example
+
+Here's a complete example for a typical infrastructure project:
+
+### Project structure
+
+```
+.
+├── .gitlab-ci.yml
+├── terragrunt.hcl (root configuration)
+├── modules/ (reusable Terraform modules)
+│   ├── vpc/
+│   ├── database/
+│   └── application/
+└── live/
+    ├── dev/
+    │   ├── env.hcl
+    │   ├── vpc/
+    │   │   └── terragrunt.hcl
+    │   └── app/
+    │       └── terragrunt.hcl
+    ├── staging/
+    │   ├── env.hcl
+    │   ├── vpc/
+    │   │   └── terragrunt.hcl
+    │   └── app/
+    │       └── terragrunt.hcl
+    └── production/
+        ├── env.hcl
+        ├── vpc/
+        │   └── terragrunt.hcl
+        └── app/
+            └── terragrunt.hcl
+```
+
+### Root terragrunt.hcl
+
+```hcl
+# terragrunt.hcl (repository root)
+locals {
+  # Detect environment from the directory path
+  path_parts = path_relative_to_include()
+  env        = regex("^([^/]+)/", local.path_parts)[0]
+}
+
+# Generate provider configuration
+generate "provider" {
+  path      = "provider.tf"
+  if_exists = "overwrite"
+  contents  = <<EOF
+provider "aws" {
+  region = var.aws_region
+  
+  default_tags {
+    tags = {
+      Environment = "${local.env}"
+      ManagedBy   = "terragrunt"
+      Repository  = "${get_env("CI_PROJECT_PATH", "local")}"
+      Pipeline    = "${get_env("CI_PIPELINE_ID", "local")}"
+    }
+  }
+}
+EOF
+}
+
+# Remote state configuration
+remote_state {
+  backend = "s3"
+  config = {
+    bucket       = "mycompany-terraform-state-${local.env}"
+    key          = "${path_relative_to_include()}/terraform.tfstate"
+    region       = "us-west-2"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+
+# Inputs passed to all modules
+inputs = {
+  environment = local.env
+  tags = {
+    Environment = local.env
+    Project     = get_env("CI_PROJECT_NAME", "infrastructure")
+  }
+}
+```
+
+### Environment-specific env.hcl
+
+```hcl
+# live/production/env.hcl
+locals {
+  environment = "production"
+  
+  # Production-specific settings
+  instance_type = "m6g.large"
+  min_instances = 3
+  max_instances = 10
+}
+
+# Override inputs for production
+inputs = {
+  instance_type = local.instance_type
+  min_size      = local.min_instances
+  max_size      = local.max_instances
+  
+  # Production alerting
+  enable_monitoring = true
+  alert_endpoints   = ["ops@example.com"]
+}
+```
+
+### Unit configuration
+
+```hcl
+# live/production/app/terragrunt.hcl
+include "root" {
+  path = find_in_parent_folders()
+}
+
+include "env" {
+  path = find_in_parent_folders("env.hcl")
+}
+
+terraform {
+  source = "${get_repo_root()}/modules//application"
+}
+
+dependency "vpc" {
+  config_path = "../vpc"
+}
+
+inputs = {
+  vpc_id    = dependency.vpc.outputs.vpc_id
+  subnet_ids = dependency.vpc.outputs.private_subnet_ids
+  
+  # Application-specific settings
+  app_name  = "my-application"
+  app_version = get_env("CI_COMMIT_TAG", "latest")
+}
+```
+
+### GitLab CI with merge request integration
+
+```yaml
+# .gitlab-ci.yml
+image: alpine/terragrunt:latest
+
+variables:
+  TF_INPUT: "false"
+  TG_NON_INTERACTIVE: "true"
+  TF_CLI_ARGS: "-no-color"
+  # Enable plugin caching
+  TF_PLUGIN_CACHE_DIR: "${CI_PROJECT_DIR}/.terraform.d/plugin-cache"
+
+stages:
+  - lint
+  - validate
+  - plan
+  - apply
+  - cleanup
+
+# =============================================================================
+# Templates
+# =============================================================================
+.terragrunt_template:
+  cache:
+    key: ${CI_COMMIT_REF_SLUG}
+    paths:
+      - .terragrunt-cache/
+      - .terraform.d/plugin-cache/
+  before_script:
+    - terragrunt --version
+    - mkdir -p ${TF_PLUGIN_CACHE_DIR}
+
+.environment_template:
+  extends: .terragrunt_template
+  script:
+    - cd live/${ENVIRONMENT}
+    - terragrunt run-all ${TG_COMMAND} ${TG_ARGS}
+
+# =============================================================================
+# Linting
+# =============================================================================
+fmt:
+  stage: lint
+  extends: .terragrunt_template
+  script:
+    - terraform fmt -check -recursive
+    - terragrunt hclfmt --check
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# Validation
+# =============================================================================
+validate:dev:
+  stage: validate
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: dev
+    TG_COMMAND: validate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+validate:staging:
+  stage: validate
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: staging
+    TG_COMMAND: validate
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+validate:production:
+  stage: validate
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: production
+    TG_COMMAND: validate
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# Plan
+# =============================================================================
+plan:dev:
+  stage: plan
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: dev
+    TG_COMMAND: plan
+    TG_ARGS: "-out=tfplan"
+  artifacts:
+    paths:
+      - live/dev/**/tfplan
+    expire_in: 1 day
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+plan:staging:
+  stage: plan
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: staging
+    TG_COMMAND: plan
+    TG_ARGS: "-out=tfplan"
+  artifacts:
+    paths:
+      - live/staging/**/tfplan
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+plan:production:
+  stage: plan
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: production
+    TG_COMMAND: plan
+    TG_ARGS: "-out=tfplan"
+  artifacts:
+    paths:
+      - live/production/**/tfplan
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# Apply
+# =============================================================================
+apply:dev:
+  stage: apply
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: dev
+    TG_COMMAND: apply
+    TG_ARGS: "tfplan"
+  dependencies:
+    - plan:dev
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+apply:staging:
+  stage: apply
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: staging
+    TG_COMMAND: apply
+    TG_ARGS: "tfplan"
+  dependencies:
+    - plan:staging
+  environment:
+    name: staging
+    url: https://staging.example.com
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  when: manual
+
+apply:production:
+  stage: apply
+  extends: .environment_template
+  variables:
+    ENVIRONMENT: production
+    TG_COMMAND: apply
+    TG_ARGS: "tfplan"
+  dependencies:
+    - plan:production
+  environment:
+    name: production
+    url: https://production.example.com
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  when: manual
+  allow_failure: false
+
+# =============================================================================
+# Cleanup
+# =============================================================================
+cleanup_cache:
+  stage: cleanup
+  script:
+    - echo "Cleaning up old cache files..."
+  cache: {}
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+```
+
+## Advanced: Merge request plan comments
+
+To post plan output as merge request comments, use GitLab's [Terraform Report Artifact](https://docs.gitlab.com/ee/ci/testing/unit_test_report_examples.html#terraform-report-artifacts) or a custom script:
+
+```yaml
+# Add this job to your pipeline
+plan:comment:
+  stage: plan
+  image: alpine/curl
+  variables:
+    GITLAB_API_URL: "${CI_API_V4_URL}"
+  script:
+    - |
+      # Read plan output and post as comment
+      PLAN_OUTPUT=$(cat live/${ENVIRONMENT}/plan.txt)
+      
+      curl --request POST \
+        --header "PRIVATE-TOKEN: ${GITLAB_API_TOKEN}" \
+        --data "body=## Terragrunt Plan for ${ENVIRONMENT}\n\n\`\`\`hcl\n${PLAN_OUTPUT}\n\`\`\`" \
+        "${GITLAB_API_URL}/projects/${CI_PROJECT_ID}/merge_requests/${CI_MERGE_REQUEST_IID}/notes"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+```
+
+## Security best practices
+
+<Aside type="caution">
+  Never commit credentials to your repository. Always use GitLab CI/CD variables for secrets.
+</Aside>
+
+1. **Use masked variables**: Store AWS credentials, API tokens, and other secrets as [masked CI/CD variables](https://docs.gitlab.com/ee/ci/variables/#mask-a-cicd-variable)
+
+2. **Enable OIDC authentication**: Use [GitLab's OIDC](https://docs.gitlab.com/ee/ci/secrets/id_token_authentication.html) to authenticate with cloud providers without long-lived credentials:
+
+```yaml
+  id_tokens:
+    GITLAB_ID_TOKEN:
+      aud: ${CI_SERVER_URL}
+  script:
+    - aws sts assume-role-with-web-identity \
+        --role-arn ${AWS_ROLE_ARN} \
+        --web-identity-token ${GITLAB_ID_TOKEN}
+```
+
+3. **Restrict pipeline execution**: Use [`rules`](https://docs.gitlab.com/ee/ci/yaml/#rules) to control when pipelines run, especially for production
+
+4. **Require approvals**: Enable [deployment approvals](https://docs.gitlab.com/ee/ci/environments/deployment_approvals.html) for production environments
+
+## Troubleshooting
+
+### Common issues
+
+| Issue | Solution |
+|-------|----------|
+| `terragrunt.hcl not found` | Ensure you're running from the correct directory |
+| State lock errors | Check that lock table exists and is accessible |
+| Provider caching issues | Clear the `.terragrunt-cache` directory |
+| Permission denied | Verify CI job token has appropriate permissions |
+
+### Debugging pipelines
+
+Enable debug logging:
+
+```yaml
+variables:
+  TG_LOG: "debug"
+  TF_LOG: "DEBUG"
+```
+
+## Further reading
+
+- [GitLab CI/CD Documentation](https://docs.gitlab.com/ee/ci/)
+- [Terragrunt run-all command](/reference/cli/commands/run-all)
+- [Units overview](/features/units)
+- [State backend configuration](/features/units/state-backend)
